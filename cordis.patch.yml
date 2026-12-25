@@ -1,0 +1,10 @@
+- insert:
+    - id: auto-restart-guard
+      name: '@local/auto-restart-guard'
+      config:
+        healthPollMs: 2000
+        killWaitSeconds: 20
+        maxAttempts: 3
+        healthTimeoutSeconds: 60
+        backupRetention: 10
+        rescueDeployDir: 'C:\Users\12155\Desktop\DSH救援'

@@ -1,0 +1,8 @@
+node_modules/
+archive/
+__*.png
+__*.ps1
+*.bak
+*.pre-*.json
+state.pre-*.json
+.ptc-repl-*.js
