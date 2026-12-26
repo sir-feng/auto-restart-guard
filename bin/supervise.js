@@ -922,6 +922,12 @@ async function recover(o) {
     proc, isHealthy, urlOf, hostExeWhitelist,
   } = ctx;
 
+  // 当前运行中的宿主 pid：首次进入恢复时是 superviseOnce 刚拉起的不健康宿主（launchedPid）；
+  // 后续每次恢复尝试拉起后更新为新 pid，供下一次尝试拉起前先杀掉。
+  // 不杀直接 launch 会触发 Electron 单实例锁：新进程只聚焦旧窗口，磁盘上还原的配置不生效，
+  // 健康标记始终不出现，回退必失败（2026-12-26 回退测试实测复现）。
+  let currentPid = launchedPid ?? null;
+
   log(`进入恢复流程：${reason}`);
   // 触发事件先记入 failures（DESIGN §5.2：failures = 每次恢复尝试的诊断摘要；
   // 首次拉起失败/健康超时都是恢复的触发事件，留档供事后分析）。
@@ -973,11 +979,27 @@ async function recover(o) {
     }
     log(`回拷完成：${restored.restoredFiles.join(', ')}`);
 
+    // ---- 重新拉起：先杀掉当前运行的不健康宿主，再拉起（否则 Electron 单实例锁聚焦旧窗口，还原配置不生效）----
+    if (currentPid != null) {
+      try {
+        await proc.kill(currentPid);
+        log(`恢复前已结束不健康宿主 pid ${currentPid}`);
+      } catch (err) {
+        log(`恢复前结束不健康宿主 pid ${currentPid} 失败：${String(err?.message ?? err)}，继续尝试拉起`);
+      }
+      const exited = await pollUntil(
+        async () => (await proc.isRunning(currentPid) ? null : true),
+        { intervalMs: Math.min(1000, Math.max(100, healthPollMs)), timeoutMs: (Number(killWaitSeconds) || 0) * 1000 + 10000 },
+      );
+      if (!exited) log(`恢复前等待 pid ${currentPid} 退出超时，仍尝试拉起`);
+    }
+
     // ---- 重新拉起 ----
     let newPid = null;
     try {
       const r = await proc.launch(hostLaunchCommand);
       newPid = r?.pid ?? null;
+      currentPid = newPid; // 记下新宿主，供下一次恢复尝试拉起前先杀掉
       log(`已重新拉起宿主：${hostLaunchCommand.join(' ')}${newPid ? `（pid ${newPid}）` : ''}`);
     } catch (err) {
       log(`重新拉起失败：${String(err?.message ?? err)}`);

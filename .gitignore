@@ -3,6 +3,7 @@ archive/
 __*.png
 __*.ps1
 *.bak
+*.bak-*
 *.pre-*.json
 state.pre-*.json
 .ptc-repl-*.js
