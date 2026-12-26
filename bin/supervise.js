@@ -414,7 +414,7 @@ function createRealProcDriver() {
       // 用户仍可从任务栏点开；需要前台时自行还原。
       if (process.platform === 'win32') {
         const quoted = [exe, ...args].map((a) => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)).join(' ');
-        const psCmd = `Start-Process -FilePath ${JSON.stringify(exe)} ${args.length ? `-ArgumentList @(${args.map((a) => `'${a.replace(/'/g, "''")}'`).join(',')})` : ''} -WindowStyle Minimized`;
+        const psCmd = `Start-Process -FilePath ${JSON.stringify(exe)} ${args.length ? `-ArgumentList @(${args.map((a) => `'${a.replace(/'/g, "''")}'`).join(',')})` : ''} -WindowStyle Minimized -PassThru | Select-Object -ExpandProperty Id`;
         const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', psCmd],
           { encoding: 'utf8', windowsHide: true, env });
         if (r.status !== 0) {
@@ -422,8 +422,10 @@ function createRealProcDriver() {
           err.code = 'LAUNCH_FAILED';
           throw err;
         }
-        // Start-Process 不返回 pid；健康轮询改用"检测宿主进程出现"而非 pid 跟踪。
-        return { pid: null };
+        // -PassThru 返回启动的宿主主进程 pid：恢复（recover）拉起前需先杀当前不健康宿主，
+        // 否则 Electron 单实例锁让新进程只聚焦旧窗口、磁盘还原配置不生效（2026-12-26 回退实测）。
+        const pid = Number(String(r.stdout ?? '').trim().split(/\s+/).pop());
+        return { pid: Number.isFinite(pid) && pid > 0 ? pid : null };
       }
       const child = spawn(exe, args, { detached: true, stdio: 'ignore', windowsHide: true, env });
       child.unref();
