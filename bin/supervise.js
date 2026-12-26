@@ -938,7 +938,7 @@ async function recover(o) {
     snapshotTried: backupPath,
     reason: `进入恢复：${reason}`,
     diffFiles: [],
-  });
+  }, { terminal: false });
   const sequence = await chooseRecoverySequence(backupsDir, baselineDir, { maxAttempts });
   log(`回溯恢复序列（${sequence.length} 个候选）：${sequence.map((c) => `${c.kind}:${c.label}`).join(' → ') || '(空)'}`);
 
@@ -976,7 +976,14 @@ async function recover(o) {
         snapshotTried: candidate.path,
         reason: `${candidate.kind} 回拷失败：${(restored.errors ?? []).join('; ')}`,
         diffFiles: prevForDiff?.changed ?? [],
-      });
+      }, { terminal: false });
+      // 回拷失败为终局：置 failed 终结态，避免轮次卡在 pending。
+      await store.failRound({
+        attempt,
+        snapshotTried: candidate.path,
+        reason: `${candidate.kind} 回拷失败，恢复终止`,
+        diffFiles: [],
+      }, { terminal: true });
       return { exitCode: 1, outcome: 'recover-copy-failed', round: res.round ?? round };
     }
     log(`回拷完成：${restored.restoredFiles.join(', ')}`);
@@ -1010,9 +1017,16 @@ async function recover(o) {
         snapshotTried: candidate.path,
         reason: `恢复后重新拉起失败：${String(err?.message ?? err)}`,
         diffFiles: prevForDiff?.changed ?? [],
-      });
+      }, { terminal: false });
       // 链未用尽时换下一份候选继续；用尽则整体失败。
       if (i < sequence.length - 1) continue;
+      // 末次拉起失败为终局：置 failed 终结态。
+      await store.failRound({
+        attempt,
+        snapshotTried: candidate.path,
+        reason: `恢复后重新拉起失败，恢复终止`,
+        diffFiles: [],
+      }, { terminal: true });
       return { exitCode: 1, outcome: 'recover-launch-failed', round: res.round ?? round };
     }
 
@@ -1030,12 +1044,20 @@ async function recover(o) {
       snapshotTried: candidate.path,
       reason: `恢复后健康轮询仍失败（healthTimeoutSeconds=${healthTimeoutSeconds}）`,
       diffFiles: prevForDiff?.changed ?? [],
-    });
+    }, { terminal: false });
     log(`恢复尝试 ${attempt} 失败，已记录诊断（failures ${res.round?.failures?.length ?? 0} 项），换更旧候选`);
   }
 
   // ---- 全部恢复尝试失败（任务书 e）----
   log(`恢复序列用尽（maxAttempts=${maxAttempts}），轮次 ${round.id} 标记 failed，保留现场供人工分析`);
+  // 恢复耗尽才置终结态（terminal:true）：此前各次诊断均为 terminal:false，轮次保持 pending，
+  // 避免 watchdog 在恢复进行中读到"终结 + 队列未清"而再次触发新一轮重启。
+  await store.failRound({
+    attempt: sequence.length,
+    snapshotTried: null,
+    reason: `恢复序列用尽（maxAttempts=${maxAttempts}）`,
+    diffFiles: [],
+  }, { terminal: true });
   const finalRound = (await store.readState()).currentRound ?? round;
   return { exitCode: 1, outcome: 'recovery-exhausted', round: finalRound };
 }

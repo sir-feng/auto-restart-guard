@@ -20,7 +20,8 @@
  *
  * 约束：零第三方依赖、纯 ESM、UTF-8 无 BOM；只改本文件。
  */
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import z from '@deepseek-ai/schemastery';
@@ -31,6 +32,38 @@ import { StateStore } from './lib/state.js';
 
 /** 必填服务：全局工具注册依赖 tools 服务，watchdog 轮询依赖 timer 服务（DESIGN §4/§6）。 */
 export const inject = ['tools', 'timer'];
+
+/**
+ * 检查是否有活跃的 supervise 进程在跑（跨进程防并发触发）。
+ * supervise 启动时写 <backupsDir>/state.lock（{ roundId, pid }）；锁存在且 pid 存活 → 视为活跃。
+ * watchdog 触发新一轮前检查：有活跃锁则跳过，避免多个宿主进程的 watchdog 各自触发、
+ * 与进行中的 supervise 并发，导致反复重启级联（2026-12-26 实测复现）。
+ * @param {string} backupsDir
+ * @returns {boolean}
+ */
+function supervisorActive(backupsDir) {
+  if (!backupsDir) return false;
+  const lockPath = join(backupsDir, 'state.lock');
+  if (!existsSync(lockPath)) return false;
+  try {
+    const info = JSON.parse(readFileSync(lockPath, 'utf8'));
+    const pid = Number(info?.pid);
+    if (!Number.isFinite(pid) || pid <= 0) return false;
+    if (process.platform === 'win32') {
+      const r = spawnSync('tasklist', ['/FI', `PID eq ${pid}`, '/NH', '/FO', 'CSV'],
+        { encoding: 'utf8', windowsHide: true });
+      return String(r.stdout ?? '').includes(`"${pid}"`);
+    }
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (err) {
+      return err?.code === 'EPERM'; // 存在但无权限杀 = 存活
+    }
+  } catch {
+    return false; // 锁损坏/不可读：不视为活跃，交由 state 轮次状态主判据
+  }
+}
 
 /** 默认轮询周期（DESIGN §11 healthPollMs，毫秒）。 */
 const DEFAULT_HEALTH_POLL_MS = 2000;
@@ -456,6 +489,13 @@ export function apply(ctx, config = {}) {
         return;
       }
       console.log(`${LOG} 触发条件满足（队列 ${snap.requests.length} 项、无进行中 turn、无进行中轮次）`);
+      // 跨进程防并发：若已有 supervise 在跑（锁存活），跳过本轮触发，避免与进行中的
+      // 监督进程并发、级联反复重启。
+      const { backupsDir } = deriveDirs(state.filePath);
+      if (supervisorActive(backupsDir)) {
+        console.log(`${LOG} 检测到活跃监督进程（锁存活），跳过触发，等待其结束`);
+        return;
+      }
       await onTrigger(ctx, state, config);
     } catch (err) {
       console.warn(`${LOG} watchdog tick 异常：${String(err?.stack ?? err)}`);
