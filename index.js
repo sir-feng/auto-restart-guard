@@ -281,6 +281,24 @@ function getAgentsService(ctx) {
   }
 }
 
+/**
+ * 通用安全取服务（未 inject 时属性访问会抛，先试属性再 ctx.get；全程不抛）。
+ * 供 sessionAutoResume 等可选服务探测使用（软集成：缺失返回 undefined）。
+ */
+function getService(ctx, name) {
+  try {
+    const direct = ctx?.[name];
+    if (direct) return direct;
+  } catch {
+    /* 未 inject：走 ctx.get */
+  }
+  try {
+    return ctx?.get?.(name);
+  } catch {
+    return undefined;
+  }
+}
+
 function callerSessionId(ctx, exec) {
   const fromAgent = exec?.agent?.id;
   if (typeof fromAgent === 'string' && fromAgent !== '') return fromAgent;
