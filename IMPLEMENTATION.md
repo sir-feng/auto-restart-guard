@@ -74,8 +74,11 @@ auto-restart-guard/
 - 日志：每轮 append 到 `logs/supervise-<roundId>.log`（时间戳 + 动作 + 结果）。
 
 ### 3.5 通知（lib/notify.js）
-- 重启前：对每个排队会话 `schedule.create({ title, prompt: "已重启", timing: { kind:'after', after_seconds: 0 } 或即时 run, target: { kind:'session', sessionId } })` —— 具体用 after-0 还是 `run` 即时送达以实施时实测为准。
-- 恢复后兜底：`succeeded && !notifyDone` → 直接写消息"已重启"→ 置 `notifyDone`。
+- **现行实现（2026-12-27 口径，取代早期设想的 schedule 主通道）**：新宿主插件在 armed 分支（或死区补发）
+  对每个排队会话 `sessionController.resolveAgent(sessionId)` → `agent.followup(text)` 直接投递；
+  `schedule.create` 辅助函数 `registerScheduleNotify` 仍保留但当前流程未调用。
+- 恢复后重试：`succeeded && !notifyDone` → 对未送达会话重发；`notifiedSessions` 按会话去重，
+  全部送达后置 `notifyDone`。
 - 通知文本 2026-12-27 起由 `lib/notify-text.js` 的 `buildNotice` 按 `notifyDetail` 生成（默认 full）；
   `minimal` 仍为固定文本 `已重启`。
 
@@ -203,7 +206,47 @@ spawn 捕获确认 killWait=45/maxAttempts=5/backupRetention=7/healthTimeout=90 
   客户端补 step 校验并聚焦非法字段；保存被拒时区分 revision 冲突提示；草稿以差异字段存
   `sessionStorage`、`beforeunload` 提示、保存/放弃清理、打开恢复；逐字段恢复默认不丢其他草稿。
 - `index.js`：仅同步 Config 字段 description 文案，逻辑未动。
-- 本轮未做（按评审收敛方案延后）：只读运行状态区（需 Host 只读接口）、`backupIntervalHours`
-  （需先支持修改触发间隔并重新注册 `DSHRescueAuto`）；任务名与 `KeepAuto` 保持不暴露。
+- 当时延后的两项（只读运行状态区、`backupIntervalHours`）已在 §10 完成；任务名与 `KeepAuto` 仍不暴露。
 - 实机验证（127.0.0.1:6079）：3 组 / 8 字段回显、sticky 栏滚动全程可见且不遮末行、2050 被拦截并聚焦、
   notifyDetail 保存→patch→恢复默认撤销、草稿关闭重开恢复与放弃清空均通过；回归 10/10、12/12、6/6、19/19。
+
+## 10. 运行状态区、定时备份间隔、通知去重（2026-12-27）
+
+**只读运行状态区**
+- `index.js`：用 `ctx.inject(['webServer'], ...)` + `webCtx.webServer.register({ kind:'exact',
+  path:'/auto-restart-guard/status', resource })` 注册同源只读接口（默认 auth required）；
+  返回 `generatedAt / corrupt / queueCount / round{id,status,startedAt,completedAt,recovered,attempts,
+  recoveredFrom{kind,label}} / snapshotCount / supervisorRunning / backup{intervalHours,nextRunAt}`。
+  `nextRunAt` 由 `Get-ScheduledTaskInfo DSHRescueAuto` 取（只读、缓存 10s）；不返回 sessionId / 路径。
+- `client.js`：顶部加「运行状态（只读）」卡片，10s 自动刷新 + 聚焦刷新，显示队列数、最近轮次、
+  回退版本、快照份数、监督进程、下次定时备份与更新时间；只读无操作入口；接口失败时显示不可用。
+
+**定时备份间隔**
+- `index.js` Config 新增 `backupIntervalHours`（1–24 整小时，默认 1，`.volatile()`）。
+  启动传 `ensureRescueDeployed({rescueDeployDir, backupIntervalHours})`；watchdog tick 检测这两个值变化时
+  自动重新部署/重注册（无需重载插件）。
+- `lib/rescue-deploy.js`：`ensureScheduledTask(deployDir, hours)` 同时校验动作与触发间隔
+  `Triggers[0].Repetition.Interval === PT<hours>H`，不匹配才重注册；修复 `$dst` 双反斜杠导致
+  始终误判需重注册的问题。`TASK_NAME` 改为导出供状态接口复用；`KeepAuto=96` 仍固定不暴露。
+- `client.js`：救援组加「定时备份间隔（小时）」字段；只读「定时备份计划」动态显示每 N 小时。
+
+**通知去重与归档清理**
+- `lib/state.js`：`beginRound` 增加 `notifiedSessions: []`；新增 `markSessionNotified(sessionId)`。
+- `lib/notify.js`：`sendOnce / fallbackScheduleNotify / attemptSoftResumeNotify` 按 `notifiedSessions`
+  跳过已送达会话，成功后写入记录；全部送达才置 `notifyDone`；旧状态缺字段按空集合处理。
+- `index.js`：armed 分支清队列时 `archivedRequests = curQ.requests`（覆盖，不再 concat）并写
+  `archivedRoundId`；通知/补发完成后若 `notifyDone === true` 清空 `archivedRequests` 并删除
+  `archivedRoundId`；死区补发只处理属于当前成功轮的归档。
+- `bin/supervise.js`：终局失败归档时同步写 `archivedRoundId`。
+- 测试：新增 `scripts/notify-retry-test.mjs` 4/4（部分失败后只补失败项、force 不重复、旧状态兼容）。
+
+**验证记录**
+- 只读接口同源 fetch（127.0.0.1:6079）：queue=0、round succeeded recovered=2、
+  recoveredFrom=`snapshot-20261227091957`、snapshotCount=9、supervisorRunning=false、
+  backup.intervalHours=1 + nextRunAt 有效。
+- 设置页：「运行状态」卡片出现并显示上述数据；「定时备份间隔（小时）」可回显；
+  保存 2 → patch `backupIntervalHours: 2` → 5 秒内任务触发间隔 `PT2H`、NextRunTime 更新；
+  恢复默认 → 覆盖行消失、触发间隔回到 `PT1H`；随后 `ensureScheduledTask(...,1)` 返回 ok 不再重注册。
+- 回归：notify-text 10/10、notify-retry 4/4、dryrun 12/12、selftest 6/6、fault-injection 19/19。
+- 清理：确认含 `maxAttempts: 999` 的故障测试快照 `snapshot-20261227092113` 已删除；当前快照链 9 份。
+- 未做：多会话部分失败/归档清理的真实重启端到端复验（仅单元测试与代码核对）。

@@ -665,6 +665,7 @@ export async function runSupervision(options = {}) {
         const st = await store.readState();
         if (!st.corrupt && Array.isArray(st.requests) && st.requests.length > 0) {
           st.archivedRequests = st.requests;
+          st.archivedRoundId = st.currentRound?.id ?? null;
           st.requests = [];
           await store.writeState(st);
           log(`终局失败 → 已归档并清空队列（${st.archivedRequests.length} 项），防止手动拉起后再次触发`);

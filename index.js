@@ -21,13 +21,13 @@
  * 约束：零第三方依赖、纯 ESM、UTF-8 无 BOM；只改本文件。
  */
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import z from '@deepseek-ai/schemastery';
 import { buildSupervisorArgs, defaultHostExecutable, deriveDirs } from './bin/supervise.js';
 import { registerScheduleNotify, sendOnce } from './lib/notify.js';
-import { ensureRescueDeployed } from './lib/rescue-deploy.js';
+import { ensureRescueDeployed, TASK_NAME } from './lib/rescue-deploy.js';
 import { StateStore } from './lib/state.js';
 
 /** 必填服务：全局工具注册依赖 tools 服务，watchdog 轮询依赖 timer 服务（DESIGN §4/§6）。 */
@@ -90,6 +90,8 @@ export const Config = z.object({
     .description('快照保留份数').volatile(),
   rescueDeployDir: z.string().default(join(homedir(), 'Desktop', 'DSH救援'))
     .description('救援脚本部署目录').volatile(),
+  backupIntervalHours: z.number().min(1).max(24).step(1).default(1)
+    .description('定时备份间隔（小时；自动重新注册 DSHRescueAuto）').volatile(),
   notifyDetail: z.union([z.const('full'), z.const('brief'), z.const('minimal')]).default('full')
     .description('重启通知详细程度（full=详细，brief=简要，minimal=仅「已重启」）').volatile(),
 });
@@ -115,6 +117,94 @@ function cfgNum(config, key, fallback) {
 function cfgStr(config, key, fallback) {
   const v = unwrapVolatile(config?.[key]);
   return typeof v === 'string' && v !== '' ? v : fallback;
+}
+
+/** 备份间隔归一化到 1–24 的整数小时。 */
+function normalizeBackupIntervalHours(config) {
+  const n = Math.round(cfgNum(config, 'backupIntervalHours', 1));
+  return Math.min(24, Math.max(1, n));
+}
+
+/** 统计时间链快照目录数（不含 baseline-healthy 与 tmp-restore）。 */
+function countGuardSnapshots(backupsDir) {
+  try {
+    return readdirSync(backupsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory() && d.name.startsWith('snapshot-')).length;
+  } catch {
+    return 0;
+  }
+}
+
+let nextBackupRunCache = { at: 0, value: null };
+
+/** 读取 DSHRescueAuto 的下次运行时间（只读；缓存 10 秒避免频繁起 PowerShell）。 */
+function getNextScheduledBackupRun() {
+  const now = Date.now();
+  if (now - nextBackupRunCache.at < 10000) return nextBackupRunCache.value;
+  let value = null;
+  if (process.platform === 'win32') {
+    try {
+      const ps = `$i=Get-ScheduledTaskInfo -TaskName '${TASK_NAME}' -ErrorAction SilentlyContinue; if($i -and $i.NextRunTime){$i.NextRunTime.ToUniversalTime().ToString('o')}`;
+      const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', ps], { encoding: 'utf8', windowsHide: true });
+      if (r.status === 0) {
+        const s = String(r.stdout ?? '').trim();
+        if (s) value = s;
+      }
+    } catch {
+      value = null;
+    }
+  }
+  nextBackupRunCache = { at: now, value };
+  return value;
+}
+
+/** 设置页只读运行状态快照（不含 sessionId / 路径等敏感细节）。 */
+async function buildGuardStatusSnapshot(state, config) {
+  const generatedAt = new Date().toISOString();
+  const { backupsDir } = deriveDirs(state.filePath);
+  const backup = {
+    intervalHours: normalizeBackupIntervalHours(config),
+    nextRunAt: getNextScheduledBackupRun(),
+  };
+  let snap;
+  try {
+    snap = await state.readState();
+  } catch {
+    snap = null;
+  }
+  if (!snap || snap.corrupt) {
+    return {
+      generatedAt, corrupt: true, queueCount: 0, round: null,
+      snapshotCount: countGuardSnapshots(backupsDir),
+      supervisorRunning: supervisorActive(backupsDir),
+      backup,
+    };
+  }
+  const r = snap.currentRound && typeof snap.currentRound === 'object' ? snap.currentRound : null;
+  const result = r && r.result && typeof r.result === 'object' ? r.result : {};
+  const from = result.recoveredFrom && typeof result.recoveredFrom === 'object'
+    ? {
+      kind: result.recoveredFrom.kind === 'baseline' ? 'baseline' : 'snapshot',
+      label: typeof result.recoveredFrom.label === 'string' ? result.recoveredFrom.label : '',
+    }
+    : null;
+  return {
+    generatedAt,
+    corrupt: false,
+    queueCount: Array.isArray(snap.requests) ? snap.requests.length : 0,
+    round: r ? {
+      id: typeof r.id === 'string' ? r.id : '',
+      status: typeof r.status === 'string' ? r.status : 'unknown',
+      startedAt: typeof r.startedAt === 'string' ? r.startedAt : null,
+      completedAt: typeof r.completedAt === 'string' ? r.completedAt : null,
+      recovered: result.recovered === true,
+      attempts: Number.isFinite(result.attempts) ? result.attempts : null,
+      recoveredFrom: from,
+    } : null,
+    snapshotCount: countGuardSnapshots(backupsDir),
+    supervisorRunning: supervisorActive(backupsDir),
+    backup,
+  };
 }
 
 /** 轮次"已终结"状态：只有这些状态允许 watchdog 开启新一轮（DESIGN §6.1）。 */
@@ -358,9 +448,26 @@ export function apply(ctx, config = {}) {
 
   // ---- 救援脚本桌面部署自检（M-A 合并：启动时确保桌面脚本/入口/计划任务就位）----
   // 静默执行；DSH 不开的时段由计划任务自带自愈兜底。
-  void ensureRescueDeployed({ rescueDeployDir: unwrapVolatile(config?.rescueDeployDir) }).catch((err) => {
+  const defaultRescueDir = join(homedir(), 'Desktop', 'DSH救援');
+  let lastRescueDeployDir = cfgStr(config, 'rescueDeployDir', defaultRescueDir);
+  let lastBackupIntervalHours = normalizeBackupIntervalHours(config);
+  void ensureRescueDeployed({
+    rescueDeployDir: lastRescueDeployDir,
+    backupIntervalHours: lastBackupIntervalHours,
+  }).catch((err) => {
     console.warn(`${LOG} 救援部署自检异常（不阻断守护）：${String(err?.message ?? err)}`);
   });
+  // volatile 字段不会重跑 apply；在 watchdog tick 里发现这两个值变化时重新部署/重注册任务。
+  const syncBackupSettings = () => {
+    const nextDir = cfgStr(config, 'rescueDeployDir', defaultRescueDir);
+    const nextInterval = normalizeBackupIntervalHours(config);
+    if (nextDir === lastRescueDeployDir && nextInterval === lastBackupIntervalHours) return;
+    lastRescueDeployDir = nextDir;
+    lastBackupIntervalHours = nextInterval;
+    void ensureRescueDeployed({ rescueDeployDir: nextDir, backupIntervalHours: nextInterval })
+      .then((results) => console.log(`${LOG} 救援/定时备份参数已重新部署：interval=${nextInterval}h，${results.map((x) => `${x.step}=${x.fixed ? 'fixed' : 'ok'}`).join(', ')}`))
+      .catch((err) => console.warn(`${LOG} 救援/定时备份参数重新部署异常：${String(err?.message ?? err)}`));
+  };
 
   // 声明本插件自带设置页，禁止按 schema 自动生成（官方 dsh-settings 策略）。
   ctx.inject(['settings'], (settingsCtx) => {
@@ -368,6 +475,32 @@ export function apply(ctx, config = {}) {
       settingsCtx.settings?.configure?.({ auto: false });
     } catch (err) {
       console.warn(`${LOG} 设置页策略声明失败（不阻断）：${String(err?.message ?? err)}`);
+    }
+  });
+
+  // ---- 只读运行状态接口（设置页状态卡片；同源、需登录，不返回会话 id / 路径）----
+  ctx.inject(['webServer'], (webCtx) => {
+    try {
+      webCtx.effect(() => webCtx.webServer.register({
+        kind: 'exact',
+        path: '/auto-restart-guard/status',
+        resource: async () => {
+          try {
+            const payload = await buildGuardStatusSnapshot(state, config);
+            return new Response(JSON.stringify(payload), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          } catch {
+            return new Response(JSON.stringify({ error: 'status-unavailable' }), {
+              status: 500,
+              headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' },
+            });
+          }
+        },
+      }), 'auto-restart-guard: status route');
+    } catch (err) {
+      console.warn(`${LOG} 只读状态接口注册失败（不阻断守护）：${String(err?.message ?? err)}`);
     }
   });
 
@@ -381,6 +514,7 @@ export function apply(ctx, config = {}) {
    * 满足时调用 onTrigger（默认 beginRound + 日志；M6 接真实监督进程）。
    */
   async function tick() {
+    syncBackupSettings();
     if (tickInFlight) return; // 上一轮还没跑完，跳过本次
     tickInFlight = true;
     try {
@@ -411,7 +545,9 @@ export function apply(ctx, config = {}) {
           try {
             const curQ = await state.readState();
             if (curQ && !curQ.corrupt && Array.isArray(curQ.requests) && curQ.requests.length > 0) {
-              curQ.archivedRequests = (curQ.archivedRequests || []).concat(curQ.requests);
+              // 只保留本轮待补发的快照（覆盖旧归档，避免死区补发误触上一轮的会话）。
+              curQ.archivedRequests = curQ.requests;
+              curQ.archivedRoundId = curQ.currentRound?.id ?? round.id;
               curQ.requests = [];
               await state.writeState(curQ);
               console.log(`${LOG} 已归档并清空排队队列（先清后通知，防竞争触发）`);
@@ -473,6 +609,10 @@ export function apply(ctx, config = {}) {
             const curN = await state.readState();
             if (curN && !curN.corrupt && curN.currentRound) {
               curN.currentRound.notify = notifyOutcome;
+              if (curN.currentRound.notifyDone === true) {
+                curN.archivedRequests = [];
+                delete curN.archivedRoundId;
+              }
               await state.writeState(curN);
             }
           } catch { /* 诊断写入失败不影响主流程 */ }
@@ -484,7 +624,8 @@ export function apply(ctx, config = {}) {
         // ---- 恢复补发检查（M10 第 10 轮实测死区）：succeeded + notifyDone=false + 有归档
         // 的排队请求 → 上一轮恢复分支在通知前被插件重载/宿主重启打断，通知永久丢失。
         // 此时从 archivedRequests 恢复快照做补发（带重试），补发完清归档。
-        if (round && round.status === 'succeeded' && round.notifyDone === false
+        const archivedForThisRound = !snap.archivedRoundId || snap.archivedRoundId === round?.id;
+        if (round && round.status === 'succeeded' && round.notifyDone === false && archivedForThisRound
             && Array.isArray(snap.archivedRequests) && snap.archivedRequests.length > 0) {
           console.log(`${LOG} 检测到未完成通知的成功轮次（${round.id}），从归档补发通知`);
           const NOTIFY_RETRY = { max: 3, delayMs: 5000 };
@@ -509,6 +650,10 @@ export function apply(ctx, config = {}) {
             const curN = await state.readState();
             if (curN && !curN.corrupt && curN.currentRound) {
               curN.currentRound.notify = notifyOutcome;
+              if (curN.currentRound.notifyDone === true) {
+                curN.archivedRequests = [];
+                delete curN.archivedRoundId;
+              }
               await state.writeState(curN);
             }
           } catch { /* 诊断写入失败不影响 */ }

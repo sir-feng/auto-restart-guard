@@ -17,7 +17,9 @@
 
 - 插件运行在宿主进程内，宿主一退出插件即停止，因此**重启执行者必须是独立于宿主的监督进程**。
 - 宿主 Web GUI 端口跨重启会变化（如 2816 → 4968 → 13471），**不能用固定端口探测就绪**，改用"新宿主内插件写 healthy 标记 + 新 URL 到状态文件"作为就绪信号。
-- `schedule` 服务是 Host 持久化的定时投递，可在宿主退出前登记"重启后向指定会话投递消息"的任务，宿主恢复后自动投递——这是"已重启"通知的主通道。
+- 通知由重启后的新宿主内插件投递：`sessionController.resolveAgent(sessionId)` 取到 live Agent 后
+  `agent.followup(text)` 唤醒原会话（失败时退回 `session.append` + flush）。`schedule` 投递辅助函数仍在
+  `lib/notify.js` 中保留，但当前真实流程**未使用**它作为主通道（历史设计口径已废弃）。
 - `ctx.sessions.list()` / `ctx.agents.list()` + `turnBoundaryOf()` 可用于判定活动会话。
 
 ## 2. 需求（8 步流程）与落地方式
@@ -30,7 +32,7 @@
 | 4 | 重启前安全检查 | BOM 检查、YAML/JSON 合法性、备份快照存在性与可读性，全部通过才继续 |
 | 5 | 新进程执行重启 | spawn detached 监督进程：结束宿主 → 等 20 秒 → 拉起宿主 |
 | 6 | 监控集群状态，起不来/崩溃则恢复并重拉 | 监督进程轮询 healthy 标记；超时或进程死亡 → 时间链回溯恢复 → 重新拉起（≤ 上限轮数） |
-| 7 | 成功后给队列会话发"已重启" | 重启前用 `schedule` 为每个排队会话登记投递；宿主恢复后插件兜底补发 |
+| 7 | 成功后给队列会话发"已重启" | 新宿主内插件在 armed 分支直接向每个排队会话 `followup` 通知（详细度由 `notifyDetail` 控制）；失败按会话重试/补发，`notifyDone` + `notifiedSessions` 去重 |
 | 8 | 失败后自动查因修复并开启下一次重启 | 监督进程记录轮次级诊断（文件差异/BOM/解析错误）；确定性原因自动修复（恢复快照），语义级原因留待宿主恢复后会话分析；成功后执行 7 |
 
 ## 3. 已确认决策（用户拍板记录）
@@ -55,7 +57,6 @@
 watchdog（轮询活跃会话判定）                      
 安全检查（BOM/YAML/JSON）                        
 时间链快照备份 backups/快照-<ts>/                 
-登记 schedule 投递"已重启"（每个排队会话）         
 ┌─ 触发后：spawn 监督进程（detached）────────→  ① 结束宿主进程
 │                                               ② 等 20 秒
 │                                               ③ 拉起宿主（原启动方式）
@@ -63,7 +64,7 @@ watchdog（轮询活跃会话判定）
 │                                               ⑤ 成功 → 更新 state；失败 → 时间链回溯恢复 → 重拉
 └─（宿主被杀，插件随宿主终止）                   ⑥ 每轮失败写诊断日志
 宿主恢复，插件重新加载
-  ├─ 检测 round succeeded → 向队列会话兜底补发"已重启"
+  ├─ 检测 round succeeded → resolveAgent → followup 投递通知（每个排队会话）
   └─ 更新健康基线快照、清空/归档队列
 ```
 
@@ -85,7 +86,9 @@ watchdog（轮询活跃会话判定）
 ```
 
 - 监督进程通过**继承的环境变量** `DSH_PROFILE_DIR` 解析该路径，无需猜绝对路径。
-- 路径纳入 Config 可配（`statePath` / `backupDir`），默认如上。
+- 状态目录固定为 `<DSH_PROFILE_DIR>/auto-restart-guard/`（`resolveStatePath` 支持 code 传入
+  `config.filePath` / `config.baseDir`，但不在设置页 Config schema 暴露）；可配项见 §11
+  （如 `rescueDeployDir`、`backupIntervalHours`）。
 
 ### 5.2 state.json 结构（草案）
 
@@ -97,7 +100,7 @@ watchdog（轮询活跃会话判定）
   ],
   "currentRound": null | {
     "id": "round-<ts>",
-    "status": "pending | running | recovering | succeeded | failed",
+    "status": "pending | succeeded | failed",
     "startedAt": "…",
     "attempts": 0,
     "backupPath": "…",
@@ -115,11 +118,12 @@ watchdog（轮询活跃会话判定）
 1. **触发**：watchdog 发现 队列非空 且 无正在跑 turn 的会话 → 开始一个新轮次（`currentRound.status = pending`）。
 2. **安全检查**（§8）全通过才继续；任一失败 → 中止本轮，向请求会话报告原因，队列保留待修复。
 3. **快照备份**：创建时间链快照（`snapshot-<ts>`，含 manifest 指纹），并标记"本轮备份完成"。
-4. **登记通知**：用 `schedule.create` 为每个排队会话登记一条即时投递（`kind: session`，prompt 为 `已重启`）。投递在宿主恢复后由 schedule 服务送达。
+4. **通知**：重启前不登记 schedule 投递；新宿主加载本插件后，在 armed 分支直接对每个排队会话
+   `resolveAgent → followup(通知文本)`。文本由 `notifyDetail` 生成（默认 `full`，`minimal` 为仅「已重启」）。
 5. **spawn 监督进程**（detached、继承环境、任务参数写入状态文件），插件随即等待宿主被杀。
 6. **监督进程执行**：结束宿主进程 → 等 20 秒 → 以原启动方式拉起宿主。
 7. **监控**：每 2 秒轮询——(a) 新宿主进程存活 且 (b) 状态文件出现 `round succeeded` 的 healthy 标记（由新宿主内插件写入）→ 判定成功。
-8. **成功**：监督进程把轮次标记为 `succeeded` 后退出；新宿主内插件发现 succeeded 且 `notifyDone=false` → 兜底补发"已重启"（防 schedule 通道异常），更新健康基线，归档轮次记录。
+8. **成功**：监督进程把轮次标记为 `succeeded` 后退出；新宿主内插件发现 succeeded 且 `notifyDone=false` → 向排队会话投递通知（按 `notifiedSessions` 跳过已送达会话），全部送达后清 `archivedRequests`，更新健康基线并归档轮次记录。
 9. **失败**：超时 / 进程崩溃 → 时间链回溯恢复（§7）→ 重新拉起 → 重试。达到上限（默认 3 轮）仍失败 → 标记 `failed` + 完整诊断日志，保留现场供人工/恢复后会话分析。
 
 ## 7. 备份与恢复：时间链回溯（核心设计）
@@ -151,11 +155,18 @@ watchdog（轮询活跃会话判定）
 
 ## 9. 通知机制（"已重启"）
 
-- **主通道**：重启前 `schedule.create` 为每个排队会话登记投递（`target: { kind: 'session', sessionId }`，prompt: `已重启`）。schedule 记录持久化在 Host，宿主恢复后自动向目标会话投递。
-- **兜底通道**：宿主恢复后插件加载，检测 `currentRound.status === 'succeeded'` 且 `notifyDone === false` → 直接向每个排队会话写入消息 `已重启`（防止 schedule 通道异常）。
-- **恢复状态对齐（软集成官方续跑插件，用户已拍板 A 采纳）**：通知前先探测 Host 是否提供 `sessionAutoResume` 服务（`@deepseek-ai/dsh-session-auto-resume`，当前由 dsh-mobile-plugin 挂载、官方实验性 bundle）。可用时读其 `watch` 流拿到排队会话的恢复状态，**只对 `resumed` 的会话发"已重启"**；会话被用户 dismiss 或恢复 failed 则不发（与官方"不为用户主动停止的会话续跑"语义一致，避免打扰）。该服务缺失时（如用户未装 mobile 插件）退回主/兜底通道，**不作为硬依赖**——不能设成必选 `inject`，避免用户卸载 mobile 时本插件挂掉。
-- 通知文本：**仅"已重启"**（用户明确要求）。
-- 投递去重：`notifyDone` 置位防止主/兜底双发；软集成只做"发不发"的过滤，不接管重复投递计数。
+- **实际通道（2026-12-27 口径）**：新宿主插件加载后，`armed` 分支（或请求清空后的死区补发分支）
+  对每个排队会话 `sessionController.resolveAgent(sessionId)` 取 live Agent → `agent.followup(text)`；
+  无 agent 时退回 `session.append('user/message')` + `sessions.flush`。`lib/notify.js` 的
+  `registerScheduleNotify` 仍保留为未使用的辅助导出，不是当前主通道。
+- **软集成 `sessionAutoResume`（可选，不硬依赖）**：`attemptSoftResumeNotify` 可订阅其 `watch` 流，
+  只对 `resumed` 的会话投递；但当前 index.js 的调用统一传 `preferSoft:false`（避免
+  `sessionAutoResume.decide` 对 followup turn 的 inbox 做 splice 导致 turn 被中断），所以默认不启用该通道。
+  缺失该服务不影响守护。
+- **通知文本**：由 `buildNotice(round,{detail,stateFilePath})` 生成；默认 `full`，`brief` 精简，
+  `minimal` 仅「已重启」；旧轮次缺字段自动省略/标注。
+- **投递去重**：`notifyDone` 置位表示本轮全部送达；`notifiedSessions` 按会话记录本轮已成功送达的
+  sessionId，重试只补未送达会话；`archivedRequests` 只属于当前轮，全部送达后清空（不再无限累加）。
 
 ## 10. 失败自愈（第 8 步）
 
@@ -177,6 +188,7 @@ watchdog（轮询活跃会话判定）
   "maxAttempts": 3,               // 单轮内恢复重试上限
   "backupRetention": 10,          // 时间链保留份数
   "rescueDeployDir": "<Desktop>/DSH救援",  // 救援脚本部署目录
+  "backupIntervalHours": 1,       // 定时备份间隔（1–24 小时；2026-12-27）
   "notifyDetail": "full"          // full | brief | minimal（2026-12-27）
 }
 ```
@@ -196,7 +208,7 @@ watchdog（轮询活跃会话判定）
 | Web 端口跨重启变化，固定探测失效 | 就绪信号 = 新宿主内插件写 healthy 标记 + 新 URL 到状态文件；监督轮询该标记 |
 | 监督进程成为孤儿/重复启动 | 任务锁（state 内 round id + 单一 pid 记录），启动时清理残留 |
 | 队列数据损坏 | state.json 写入用"临时文件 + 原子改名"，损坏时从最近快照后的 `logs` 恢复诊断 |
-| schedule 投递静默失败 | 宿主恢复后插件兜底补发 + `notifyDone` 去重 |
+| 通知投递失败/部分失败 | 插件按会话重试（`notifiedSessions` 跳过已送达）+ `notifyDone` 终态去重；归档仅当前轮 |
 | 恢复把配置回退到用户不想要的状态 | 时间链全程留档、滚动保留 10 份 + 永久健康基线；文档记录每份快照的时间与来源 |
 | 真实重启打断用户正在进行的会话 | 触发条件只排除"正在跑 turn 的会话"；真实重启前必须征求用户同意并择机执行 |
 
@@ -313,7 +325,8 @@ watchdog（轮询活跃会话判定）
 - **信息架构**：3 个固定可见分组（不折叠）：**通知**（`notifyDetail`，置顶，标签「基本」）/
   **重启调优**（触发与轮询：`watchdogPollMs`、`healthPollMs`；恢复与备份：`killWaitSeconds`、
   `healthTimeoutSeconds`、`maxAttempts`、`backupRetention`；标签「通常无需修改」）/
-  **救援与定时备份**（`rescueDeployDir` + 只读「定时备份计划」行：`DSHRescueAuto · 每小时 · 保留 96 份`）。
+  **救援与定时备份**（`rescueDeployDir` + `backupIntervalHours`（§21 新增）+ 只读「定时备份计划」行：
+  `DSHRescueAuto · 每 N 小时 · 保留 96 份`）。
 - **视觉**：沿用 DSH 设置页样式：18px/500 页标题、13px/500 组标题、0.5px 卡片描边 + 20px 圆角、
   36px 高控件 + 12px 圆角、行内左侧标签/说明 + 右侧控件；全部用官方
   `--dsw-alias-*` / `--dsw-radius-*` token（跟随主题），不硬编码白色；控件有
@@ -327,10 +340,46 @@ watchdog（轮询活跃会话判定）
   `maxAttempts` 说明「健康基线始终最后兜底；调大恢复更久」。
 - **草稿保护**：未保存修改写 `sessionStorage`（仅差异字段），重新打开设置页自动恢复；
   `beforeunload` 提示；保存/放弃/恢复默认清理；逐字段「恢复默认」不影响其他草稿字段。
-- **本轮不做**：只读运行状态区（需 Host 只读接口）；定时备份参数暴露
-  （需先支持修改触发间隔并重新注册任务）；任务名 / `KeepAuto` 不暴露。
+- **原计划延后、已于 §21 完成**：只读运行状态区；定时备份间隔 `backupIntervalHours`；
+  任务名 / `KeepAuto` 仍不暴露。
 - **验证（实机 127.0.0.1:6079）**：3 组 / 8 字段回显正常；底部保存栏在滚动顶部与底部都可见且不遮最后一行；
   `watchdogPollMs=2050` 被客户端拦截并聚焦该字段（`aria-invalid=true`）；`notifyDetail` 保存后
   `cordis.patch.yml` 出现对应值，恢复默认后撤销；修改 `watchdogPollMs` 后关闭再打开设置页恢复草稿
   （`sessionStorage` 仅存 `{"watchdogPollMs":"2100"}`），放弃更改后清空；现有回归
   notify-text 10/10、dryrun 12/12、selftest 6/6、fault-injection 19/19 全过。
+
+## 21. 运行状态区、定时备份参数与通知边界（2026-12-27）
+
+- **只读运行状态区**：Host 用官方 `webServer` 服务注册 `GET /auto-restart-guard/status`
+  （`kind:'exact'`，默认 `auth` required；不返回 sessionId / 路径）。返回：`generatedAt`、`corrupt`、
+  `queueCount`、`round {id,status,startedAt,completedAt,recovered,attempts,recoveredFrom{kind,label}}`、
+  `snapshotCount`、`supervisorRunning`、`backup {intervalHours,nextRunAt}`；`nextRunAt` 来自
+  `Get-ScheduledTaskInfo DSHRescueAuto`，缓存 10 秒。设置页顶部新增「运行状态（只读）」卡片，
+  10 秒自动刷新 + 窗口重新聚焦刷新，只读无操作入口。
+- **定时备份间隔**：Config 新增 `backupIntervalHours`（1–24 整小时，默认 1，`.volatile()`）。
+  `ensureScheduledTask(deployDir, hours)` 现在同时校验任务动作与触发间隔
+  （`Triggers[0].Repetition.Interval` 应为 `PT<hours>H`），两者都匹配才 `ok`，否则（或任务不存在/非 Ready）
+  重新注册。修复了原 `$dst` 路径经双反斜杠转义导致始终匹配失败、每次加载都重注册任务的问题。
+  `apply` 启动时部署；watchdog tick 检测 `backupIntervalHours` / `rescueDeployDir` 变化后自动重新部署，
+  因此保存后约一个 `watchdogPollMs` 内生效，无需重载插件。设置页救援组增加该字段并动态显示
+  「定时备份计划」的间隔；`KeepAuto=96` 仍由救援脚本默认管理、不暴露；任务名固定 `DSHRescueAuto`。
+- **通知去重与归档清理**：`round.notifiedSessions` 记录本轮已成功送达通知的 sessionId；重试时
+  `sendOnce` / `fallbackScheduleNotify` 跳过这些会话，只补未送达；全部送达才置 `notifyDone=true`；
+  旧状态缺该字段按空集合处理。`archivedRequests` 改为仅保存当前轮待补发请求（armed 分支清队列时
+  覆盖而非拼接，并写 `archivedRoundId`）；通知全部送达后清空 `archivedRequests` 与 `archivedRoundId`；
+  死区补发仅在该归档属于当前成功轮时执行。最终失败时监督进程归档亦写 `archivedRoundId`。
+- **清理**：确认故障测试快照 `snapshot-20261227092113` 含 `maxAttempts: 999` 后删除（仅此一份）；
+  当前快照链 9 份。旧文档口径（`schedule` 主通道 / `statePath`、`backupDir` / `running|recovering`）
+  已在 §1/§2/§5/§6/§9/§13 修正为实际实现。
+- **验证**：
+  - `notify-retry-test.mjs` 4/4（A/C 首次成功、B 失败 → 重试只补 B → 全部完成；force 不再重复；
+    旧状态缺 `notifiedSessions` 仍正常通知）。
+  - `notify-text-test` 10/10、`dryrun` 12/12、`selftest` 6/6、`fault-injection` 19/19。
+  - 只读接口（本机 127.0.0.1:6079 同源 fetch）：queue=0、round succeeded recovered=2、
+    recoveredFrom=`snapshot-20261227091957`、snapshotCount=9、supervisorRunning=false、
+    backup.intervalHours=1 + nextRunAt 有效；设置页出现「运行状态」卡片并正确显示各行。
+  - 设置页新增「定时备份间隔（小时）」：保存 2 后 patch 出现 `backupIntervalHours: 2`，
+    5 秒内 `DSHRescueAuto` 触发间隔变为 `PT2H` 且 NextRunTime 更新；点「恢复默认」后覆盖行消失、
+    触发间隔回到 `PT1H`；之后调用 `ensureScheduledTask(..., 1)` 返回 `{fixed:false, detail:'ok'}`
+    （不再无谓重注册）。
+- **未做**：多会话部分失败/归档清理的真实重启复验（只有单元测试与代码核对）；Desktop 退出方式维持现状。
