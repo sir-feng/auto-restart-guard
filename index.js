@@ -67,6 +67,8 @@ function supervisorActive(backupsDir) {
 
 /** 默认轮询周期（DESIGN §11 healthPollMs，毫秒）。 */
 const DEFAULT_HEALTH_POLL_MS = 2000;
+/** 默认 watchdog 轮询周期（毫秒）。 */
+const DEFAULT_WATCHDOG_POLL_MS = 2000;
 
 /**
  * DSH 设置页配置 schema（M-B 设置暴露）。
@@ -75,7 +77,9 @@ const DEFAULT_HEALTH_POLL_MS = 2000;
  */
 export const Config = z.object({
   healthPollMs: z.number().min(100).max(60000).step(100).default(DEFAULT_HEALTH_POLL_MS)
-    .description('watchdog 轮询间隔（毫秒）').volatile(),
+    .description('监督进程健康轮询间隔（毫秒）').volatile(),
+  watchdogPollMs: z.number().min(100).max(60000).step(100).default(DEFAULT_WATCHDOG_POLL_MS)
+    .description('watchdog 检查队列的轮询间隔（毫秒）').volatile(),
   killWaitSeconds: z.number().min(0).max(600).step(1).default(20)
     .description('结束宿主进程后、拉起前等待的秒数').volatile(),
   maxAttempts: z.number().min(1).max(20).step(1).default(3)
@@ -86,6 +90,8 @@ export const Config = z.object({
     .description('时间链快照滚动保留份数（基线不受影响）').volatile(),
   rescueDeployDir: z.string().default(join(homedir(), 'Desktop', 'DSH救援'))
     .description('救援脚本桌面部署目录').volatile(),
+  notifyDetail: z.union([z.const('full'), z.const('brief'), z.const('minimal')]).default('full')
+    .description('重启成功通知的详细程度（full=含日志路径与恢复记录）').volatile(),
 });
 
 /**
@@ -103,6 +109,12 @@ function unwrapVolatile(value) {
 function cfgNum(config, key, fallback) {
   const v = unwrapVolatile(config?.[key]);
   return Number.isFinite(v) ? v : fallback;
+}
+
+/** 读取一个字符串配置项，无效值回退默认。 */
+function cfgStr(config, key, fallback) {
+  const v = unwrapVolatile(config?.[key]);
+  return typeof v === 'string' && v !== '' ? v : fallback;
 }
 
 /** 轮次"已终结"状态：只有这些状态允许 watchdog 开启新一轮（DESIGN §6.1）。 */
@@ -350,8 +362,14 @@ export function apply(ctx, config = {}) {
     console.warn(`${LOG} 救援部署自检异常（不阻断守护）：${String(err?.message ?? err)}`);
   });
 
-  // ---- 轮询周期（DESIGN §11 healthPollMs，默认 2000ms）----
-  const pollMs = cfgNum(config, 'healthPollMs', DEFAULT_HEALTH_POLL_MS);
+  // 声明本插件自带设置页，禁止按 schema 自动生成（官方 dsh-settings 策略）。
+  ctx.inject(['settings'], (settingsCtx) => {
+    try {
+      settingsCtx.settings?.configure?.({ auto: false });
+    } catch (err) {
+      console.warn(`${LOG} 设置页策略声明失败（不阻断）：${String(err?.message ?? err)}`);
+    }
+  });
 
   // ---- 防重入：tick 异步（要读状态文件），interval 不等 Promise ----
   let tickInFlight = false;
@@ -380,7 +398,9 @@ export function apply(ctx, config = {}) {
       const round = snap.currentRound;
       if (round && round.status === 'pending' && round.armed === true) {
         console.log(`${LOG} 检测到 armed 轮次（${round.id}），宿主已重启，标记 succeeded 并通知`);
-        const markRes = await state.completeRound({ healthy: true, recovered: false, attempts: 0 });
+        // 只补 healthy 标记：recovered/attempts/recoveredFrom 由监督进程在拉起前写入，
+        // completeRound 会合并 result，不能被这里覆盖成「首次尝试，未回退」。
+        const markRes = await state.completeRound({ healthy: true });
         if (markRes.corrupt || !markRes.ok) {
           console.warn(`${LOG} 宿主恢复后标记 succeeded 失败：${JSON.stringify(markRes)}`);
         } else {
@@ -430,7 +450,9 @@ export function apply(ctx, config = {}) {
           for (let attempt = 1; attempt <= NOTIFY_RETRY.max; attempt++) {
             try {
               const force = attempt > 1; // 首次正常走（含去重），重试强制
-              const notify = await sendOnce(ctx, state, snap.requests, { preferSoft: false, force });
+              const notify = await sendOnce(ctx, state, snap.requests, {
+                preferSoft: false, force, detail: cfgStr(config, 'notifyDetail', 'full'),
+              });
               notifyOutcome = notify;
               console.log(`${LOG} 已重启通知（尝试 ${attempt}/${NOTIFY_RETRY.max}）：method=${notify.method} notified=${notify.notified.length} skipped=${notify.skipped.length} failures=${notify.failures.length}`);
               if (notify.failures.length === 0) break; // 无失败项 → 结束
@@ -470,7 +492,9 @@ export function apply(ctx, config = {}) {
           for (let attempt = 1; attempt <= NOTIFY_RETRY.max; attempt++) {
             try {
               const force = attempt > 1;
-              const notify = await sendOnce(ctx, state, snap.archivedRequests, { preferSoft: false, force });
+              const notify = await sendOnce(ctx, state, snap.archivedRequests, {
+                preferSoft: false, force, detail: cfgStr(config, 'notifyDetail', 'full'),
+              });
               notifyOutcome = notify;
               console.log(`${LOG} 补发通知（尝试 ${attempt}/${NOTIFY_RETRY.max}）：notified=${notify.notified.length} failures=${notify.failures.length}`);
               if (notify.failures.length === 0) break;
@@ -608,7 +632,18 @@ export function apply(ctx, config = {}) {
 
   // ---- 2) watchdog（随 ctx.effect 注册，插件卸载时清理 interval）----
   ctx.effect(() => {
-    const disposeTimer = ctx.interval(() => { void tick(); }, pollMs);
-    return () => disposeTimer();
+    let disposeTimer = null;
+    let currentMs = -1;
+    let stopped = false;
+    const arm = () => {
+      if (stopped) return;
+      const ms = cfgNum(config, 'watchdogPollMs', DEFAULT_WATCHDOG_POLL_MS);
+      if (ms === currentMs && disposeTimer) return;
+      try { disposeTimer?.(); } catch { /* 旧定时器已清理 */ }
+      currentMs = ms;
+      disposeTimer = ctx.interval(() => { arm(); void tick(); }, ms);
+    };
+    arm();
+    return () => { stopped = true; try { disposeTimer?.(); } catch { /* 已清理 */ } };
   }, 'auto-restart-guard:watchdog');
 }

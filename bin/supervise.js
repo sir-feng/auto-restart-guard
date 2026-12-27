@@ -29,7 +29,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtempSync, rmSync as rmSyncRecursive } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { StateStore } from '../lib/state.js';
@@ -832,6 +832,22 @@ async function superviseOnce(ctx) {
     return { exitCode: 1, outcome: 'no-launch-command', round: res.round ?? round };
   }
   let launchedPid = null;
+  // 记录本次拉起的计划结果：新宿主内插件在 armed 分支标记 succeeded 后立即通知，
+  // 此时监督进程还没来得及调用 finishSuccess；先把 recovered/attempts 写入，通知才能读到准确值。
+  try {
+    const planState = await store.readState();
+    if (planState && !planState.corrupt && planState.currentRound) {
+      planState.currentRound.result = {
+        ...(planState.currentRound.result ?? {}),
+        recovered: false,
+        attempts: 0,
+        recoveredFrom: null,
+      };
+      await store.writeState(planState);
+    }
+  } catch (err) {
+    log(`写入首次拉起结果失败（不阻断）：${String(err?.message ?? err)}`);
+  }
   try {
     const r = await proc.launch(hostLaunchCommand);
     launchedPid = r?.pid ?? null;
@@ -1005,6 +1021,27 @@ async function recover(o) {
 
     // ---- 重新拉起 ----
     let newPid = null;
+    // 同首次拉起：先把本次恢复尝试的候选写进 result，供新宿主 armed 分支通知时读取「回退版本」。
+    try {
+      const planState = await store.readState();
+      if (planState && !planState.corrupt && planState.currentRound) {
+        planState.currentRound.result = {
+          ...(planState.currentRound.result ?? {}),
+          recovered: true,
+          attempts: attempt,
+          recoveredFrom: {
+            kind: candidate.kind,
+            label: candidate.kind === 'baseline'
+              ? 'baseline-healthy'
+              : (basename(candidate.path) || candidate.label || '未知'),
+            path: candidate.path,
+          },
+        };
+        await store.writeState(planState);
+      }
+    } catch (err) {
+      log(`写入恢复尝试结果失败（不阻断）：${String(err?.message ?? err)}`);
+    }
     try {
       const r = await proc.launch(hostLaunchCommand);
       newPid = r?.pid ?? null;
@@ -1036,7 +1073,16 @@ async function recover(o) {
       healthPollMs, healthTimeoutSeconds, proc, launchedPid: newPid, hostPid, isHealthy, urlOf,
     });
     if (healthOk) {
-      return finishSuccess({ ctx, store, state, round, log, attempts: attempt, recovered: true });
+      return finishSuccess({
+        ctx, store, state, round, log, attempts: attempt, recovered: true,
+        recoveredFrom: {
+          kind: candidate.kind,
+          label: candidate.kind === 'baseline'
+            ? 'baseline-healthy'
+            : (basename(candidate.path) || candidate.label || '未知'),
+          path: candidate.path,
+        },
+      });
     }
     // 本次恢复失败：记录差异 + failRound 诊断，换更旧一份（DESIGN §7 第 3 步）。
     const res = await store.failRound({
@@ -1067,7 +1113,7 @@ async function recover(o) {
  * M7 通知由宿主侧完成（本进程只标记状态）。
  */
 async function finishSuccess(o) {
-  const { ctx, store, state, round, log, attempts, recovered } = o;
+  const { ctx, store, state, round, log, attempts, recovered, recoveredFrom } = o;
   const { urlOf } = ctx;
   const result = {};
   if (typeof urlOf === 'function') {
@@ -1081,6 +1127,7 @@ async function finishSuccess(o) {
   }
   result.recovered = recovered;
   result.attempts = attempts;
+  if (recoveredFrom !== undefined) result.recoveredFrom = recoveredFrom;
   const res = await store.completeRound(result);
   if (res.ok) {
     log(`轮次 ${round.id} 标记 succeeded（attempts=${attempts}，recovered=${recovered}）`);

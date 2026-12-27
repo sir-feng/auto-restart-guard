@@ -76,7 +76,8 @@ auto-restart-guard/
 ### 3.5 通知（lib/notify.js）
 - 重启前：对每个排队会话 `schedule.create({ title, prompt: "已重启", timing: { kind:'after', after_seconds: 0 } 或即时 run, target: { kind:'session', sessionId } })` —— 具体用 after-0 还是 `run` 即时送达以实施时实测为准。
 - 恢复后兜底：`succeeded && !notifyDone` → 直接写消息"已重启"→ 置 `notifyDone`。
-- 通知文本固定为 `已重启`。
+- 通知文本 2026-12-27 起由 `lib/notify-text.js` 的 `buildNotice` 按 `notifyDetail` 生成（默认 full）；
+  `minimal` 仍为固定文本 `已重启`。
 
 ### 3.6 全局工具（index.js）
 - `ctx.tools.register({ name: 'auto_restart_enqueue', description, parameters })`：参数 `{ action: 'enqueue'|'cancel', reason?: string }`。
@@ -134,8 +135,9 @@ M1–M10 全部完成并验收：
   healthTimeoutSeconds / backupRetention / rescueDeployDir。
 
 **设置页注册（M-B，2026-12-22）**：index.js 导出 `Config = z.object({...})`（@deepseek-ai/schemastery），
-全部字段标 `.volatile()`。宿主 settings 按 schema 自动生成设置页表单，改后无需重载插件即可生效
-（loader 走 volatile-only 热更新）。`apply` 用 `unwrapVolatile`/`cfgNum` 解包 Volatile 引用后取值。
+全部字段标 `.volatile()`。`apply` 用 `unwrapVolatile`/`cfgNum` 解包 Volatile 引用后取值。
+**更正（2026-12-27）**：已安装 DSH 0.3.0-rc.4 的 `dsh-settings` 文档写明「按 schema 自动生成设置页
+目前没有已发布的客户端这样做」，只导出 Config 不会出现设置页；实际设置页见 §9。
 新增 `backupRetention` 滚动保留实现：`lib/backup.js` 的 `pruneSnapshots(backupDir, retention)`
 （按时间倒序删超量旧快照，baseline-healthy 不动），经 `--backup-retention` CLI 接线进
 `bin/supervise.js`，快照创建后立即清理。实测：`Config.listConfigs` 状态 absent→schema；
@@ -149,3 +151,43 @@ spawn 捕获确认 killWait=45/maxAttempts=5/backupRetention=7/healthTimeout=90 
   `$dst/$src`（任务执行是新会话，变量不存在）→ 改为烘焙内联路径；③lnk 参数双反斜杠转义。
 - 回归：dryrun 10/10、selftest 6/6、fault-injection 19/19 ✓。
 - 桌面最终态：`DSH救援.lnk`（唯一入口）+ `DSH救援\dsh-rescue.ps1`；旧 `DSH一键还原.lnk` 已移除。
+
+## 9. 设置页与详细重启通知（2026-12-27）
+
+**设置页**
+- 新增 `client.js`（无构建，`window.__ModuleLoader__.load({ id:'@local/auto-restart-guard', factory(require){...} })`），
+  由 `package.json` 的 `./client` 导出 + `dsh.client`（platform=web，inject locale/ui-settings）加载。
+- `apply` 中 `ctx.configForms.describe()` 订阅共享镜像，按本插件独有字段（`rescueDeployDir` +
+  `killWaitSeconds`）找到命名空间（当前 `include:auto-restart-guard`，不写死）；`ctx.configForms.get(ns)`
+  得到官方表单（`getSnapshot/subscribe/mutate/unset`，带 revision）。向 `settings.section` 注册
+  `{ id:'auto-restart-guard', order:60, label }`，组件用 React + `useSyncExternalStore` 渲染草稿表单；
+  保存 `mutate([{op:'set',path:[key],value}], revision)`，已覆盖字段可 `unset` 恢复默认。
+- 校验：数字字段在客户端按 Config 的 min/max/integer 预检，非法输入只提示不写盘；Host 仍做最终校验。
+- Host `apply` 里 `ctx.inject(['settings'], c => c.settings?.configure?.({ auto:false }))` 声明自带页面。
+
+**配置**
+- `Config` 新增 `watchdogPollMs`（100–60000，step 100，默认 2000）与 `notifyDetail`
+  （union full|brief|minimal，默认 full），均 `.volatile()`。
+- watchdog 改为可重排定时器：每轮 tick 前按当前 `watchdogPollMs` 重新设置 interval，修改即时生效；
+  `healthPollMs` 只传给监督进程做健康轮询。
+
+**通知数据与文本**
+- `bin/supervise.js`：首次拉起前写 `result.{recovered:false, attempts:0, recoveredFrom:null}`；
+  每次恢复拉起前写 `{recovered:true, attempts:attempt, recoveredFrom:{kind,label,path}}`。
+  `finishSuccess` 也带 `recoveredFrom`；`lib/state.js` 的 `completeRound` 改为合并 result
+  （已 succeeded 时同样合并）并写 `completedAt`。
+- 新增 `lib/notify-text.js`：`buildNotice(round,{detail,stateFilePath})`；full 输出状态/轮次/耗时/
+  重启前快照/回退版本/恢复记录（≤10 条）/日志路径/备份目录/新地址；brief 仅状态/耗时/回退版本；
+  minimal 仅 `已重启`；旧状态缺字段时省略或标注。
+- `lib/notify.js`：`deliverDirect` 接收文本；`sendOnce`/soft/fallback/registerScheduleNotify 通过
+  `noticeFromState` 生成文本；重试复用同一文本；去重与投递逻辑不变。
+- 仍只在 succeeded 时通知；失败轮次诊断留在 state 与 `logs/supervise-<roundId>.log`。
+
+**验证记录（2026-12-27）**
+- `node scripts/notify-text-test.mjs`：10/10。
+- `node scripts/dryrun.mjs`：12/12（新增 full/minimal 断言与恢复路径 recoveredFrom/attempts/completedAt 落盘用例）。
+- `node bin/supervise.js --selftest`：6/6；`node scripts/fault-injection-test.mjs`：19/19。
+- 真实 Web 设置页（本机 12798）：设置侧栏出现「自动重启守护」，8 字段回显正确；修改 `notifyDetail`
+  保存 → `cordis.patch.yml` 出现 `notifyDetail: brief`；点「恢复默认」→ 文件与测试前备份逐字节一致；
+  输入越界 watchdogPollMs=999999 → 提示「输入无效」且文件未变。
+- 未做：真实宿主重启端到端通知验证（需用户同意并挑时间）。

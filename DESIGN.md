@@ -42,7 +42,7 @@
 | 命名 | 目录英文 `auto-restart-guard`、包名 `@local/auto-restart-guard`、**仅显示名用中文**"自动重启守护" |
 | 备份范围 | `cordis.yml`、`cordis.patch.yml`、`package.json`；**凭据类文件不备份**（避免敏感凭据外溢到插件目录） |
 | 队列取消 | 支持：会话可再次调用工具取消自己的排队 |
-| 通知内容 | **仅发送"已重启"**（不附带耗时/轮次摘要） |
+| 通知内容 | 初版仅发送"已重启"；2026-12-27 改为可配置详细度，默认 `full`：状态、耗时、回退版本、恢复记录、日志与备份路径（见 §19） |
 | 失败恢复策略 | 时间链回溯（见 §7），不采用"选最近备份" |
 
 ## 4. 总体架构
@@ -172,17 +172,18 @@ watchdog（轮询活跃会话判定）
 {
   "killWaitSeconds": 20,          // 杀宿主后等待秒数
   "healthTimeoutSeconds": 60,     // 健康超时
-  "healthPollMs": 2000,           // 轮询间隔
+  "healthPollMs": 2000,           // 监督进程健康轮询间隔
+  "watchdogPollMs": 2000,         // watchdog 检查队列的轮询间隔（2026-12-27 拆分）
   "maxAttempts": 3,               // 单轮内恢复重试上限
   "backupRetention": 10,          // 时间链保留份数
-  "statePath": "<DSH_PROFILE_DIR>/auto-restart-guard/state.json",
-  "backupDir":   "<DSH_PROFILE_DIR>/auto-restart-guard/backups"
+  "rescueDeployDir": "<Desktop>/DSH救援",  // 救援脚本部署目录
+  "notifyDetail": "full"          // full | brief | minimal（2026-12-27）
 }
 ```
 
 ## 12. 非目标 / 反目标
 
-- 不做桌面客户端 GUI / 不做 Web 设置界面（本期为纯 Host 插件）。
+- 不做独立桌面/Web GUI；设置页由浏览器半侧注册到 DSH 设置面板（2026-12-27，见 §19），不新增独立页面或服务器。
 - 不备份任何凭据类文件。
 - 不在用户未明确同意时执行真实重启（干跑除外）。
 - 不处理人为关机、断电、死机等宿主不可控场景（这些场景下监督进程也无法自愈，如实记录）。
@@ -267,7 +268,36 @@ watchdog（轮询活跃会话判定）
 
 - `index.js` 导出 `Config`（schemastery `z.object`），6 个字段全部 `.volatile()`：
   healthPollMs / killWaitSeconds / maxAttempts / healthTimeoutSeconds / backupRetention / rescueDeployDir。
-- 宿主 settings 依据 schema 自动生成设置页表单（改后 loader 做 volatile-only 热更新，不重载插件）。
+- **更正（2026-12-27）**：`Config` 只让宿主可内省 schema；已安装 DSH 0.3.0-rc.4 的 `dsh-settings` 文档写明
+  按 schema 自动生成设置页「目前没有已发布的客户端这样做」，因此只导出 Config 不会出现设置页。
+  实际设置页由 `client.js` 向官方 `settings.section` slot 注册（见 §19）。
 - `apply` 经 `unwrapVolatile`/`cfgNum` 解包 Volatile 引用取值。
 - `backupRetention` 落地：`pruneSnapshots` 滚动保留最近 N 份快照，基线不动，经 CLI `--backup-retention` 接线。
 - 实测：Config.listConfigs 状态 absent→schema；spawn 捕获确认 volatile 值正确传入监督进程。
+
+## 19. 设置页 + 详细重启通知（2026-12-27）
+
+- **设置页（浏览器半侧）**：新增 `client.js`（纯 JS、无构建，`window.__ModuleLoader__.load` 格式），
+  `package.json` 增加 `./client` 导出与 `dsh.client`（platform=web，inject locale/ui-settings）。
+  在 `apply` 中通过 `ctx.configForms.describe()` 找到本插件的配置命名空间（本机为
+  `include:auto-restart-guard`，不写死），用 `ctx.configForms.get(ns)` 绑定官方表单；向
+  `settings.section` 注册 id=`auto-restart-guard`、order=60 的页面。保存走 `form.mutate(ops, revision)`
+  （Host 校验并持久化到 profile patch），逐字段「恢复默认」走 `form.unset`。Host 端在
+  `ctx.inject(['settings'], ...)` 中调用 `settings.configure({ auto: false })` 声明自带页面。
+- **配置项**：新增 `watchdogPollMs`（默认 2000，watchdog 改用可重排定时器，修改即时生效）与
+  `notifyDetail`（full|brief|minimal，默认 full）。`healthPollMs` 仅用于监督进程健康轮询。
+- **通知数据**：监督进程在拉起前把 `recovered/attempts/recoveredFrom` 写入 `currentRound.result`
+  （恢复时 `recoveredFrom={kind,label,path}`，快照 label 取目录名、基线为 baseline-healthy）；
+  `completeRound` 写 `completedAt` 并把 result 改为**合并**而非覆盖，已 succeeded 时也合并
+  （新宿主 armed 分支先置 healthy 时，finishSuccess 仍能补全 recoveredFrom，旧字段 url/backup 不丢）。
+- **通知文本**：新增 `lib/notify-text.js` 的 `buildNotice(round,{detail,stateFilePath})`，`lib/notify.js`
+  的直接投递/兜底/软通道共用；文本在发送时按当前轮次生成，重试内容一致。`full` 含：状态（首次/经 N 次
+  恢复尝试已回退）、轮次 id、耗时（startedAt→completedAt）、重启前快照、回退版本（快照名/健康基线/无）、
+  恢复记录（触发 + 各次失败原因与差异文件 + 成功尝试，最多 10 条）、日志
+  `<profileDir>/auto-restart-guard/logs/supervise-<roundId>.log`、备份目录、新地址（有则带）。
+  `brief` 仅状态/耗时/回退版本；`minimal` 仅「已重启」。旧状态缺字段时省略或标注「未知（旧记录）」。
+- **仍不做**：失败轮次通知（宿主可能起不来，诊断留在 state 与日志）。
+- **验证**：`scripts/notify-text-test.mjs` 10/10；`scripts/dryrun.mjs` 12/12（含恢复路径 recoveredFrom/
+  attempts/completedAt 落盘且不被 armed 分支覆盖、minimal 文本）；selftest 6/6；fault-injection 19/19；
+  真实 Web 设置页实测：出现「自动重启守护」、8 个字段回显、修改 notifyDetail 保存后
+  `cordis.patch.yml` 出现 `notifyDetail: brief`、恢复默认后文件与备份逐字节一致、越界输入被拦截且不写盘。

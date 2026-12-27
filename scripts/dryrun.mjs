@@ -166,7 +166,7 @@ async function main() {
       && afterSup.currentRound?.result?.url === NEW_HOST_URL
       && mock.kills.length === 1 && mock.launched.length >= 1,
     `exitCode=${sup.exitCode}, outcome=${sup.outcome}, status=${afterSup.currentRound?.status}, `
-    + `result.url=${afterSup.currentRound?.result?.url}, kills=${mock.kills.length}, launches=${mock.launched.length}`);
+    + `result=${JSON.stringify(afterSup.currentRound?.result)}, kills=${mock.kills.length}, launches=${mock.launched.length}`);
 
   // ---- 步骤 6：恢复后通知（soft 探测缺失 → 兜底 schedule 通道；notifyDone 去重）----
   const queueSnapshot = afterSup.requests;
@@ -185,11 +185,28 @@ async function main() {
     && notify1.notified.length === queueSnapshot.length
     && notify1.notified.every((id) => queueSnapshot.some((r) => r.sessionId === id))
     && delivered.length === queueSnapshot.length
-    && notifiedTexts.every((t) => t === NOTICE_TEXT);
-  step('6) 恢复后通知：method=schedule，覆盖全部排队会话，文本=已重启',
+    && notifiedTexts.every((t) => typeof t === 'string' && t.startsWith(`${NOTICE_TEXT}\n状态：成功（首次尝试，未回退）`));
+  step('6) 恢复后通知：method=schedule，覆盖全部排队会话，full 文本含状态/日志',
     notify1.method === 'schedule' && notifiedAll,
     `method=${notify1.method}, notified=[${notify1.notified.join(', ')}], `
-    + `文本=${JSON.stringify(notifiedTexts)}, notifyDone=${afterNotify.currentRound?.notifyDone}`);
+    + `首条文本=${JSON.stringify(notifiedTexts[0]?.split('\n').slice(0, 6))}, notifyDone=${afterNotify.currentRound?.notifyDone}`);
+
+  const minimalDelivered = [];
+  const minimalStore = new StateStore({ baseDir: join(baseDir, 'minimal') });
+  await minimalStore.writeState(emptyState());
+  await minimalStore.beginRound({ id: 'round-minimal' });
+  await minimalStore.completeRound({ healthy: true, recovered: false, attempts: 0 });
+  await minimalStore.enqueue('session-minimal', 'dryrun');
+  const minimalSnap = await minimalStore.readState();
+  const minimalCtx = {
+    sessions: { get: (id) => ({ append: (tuples) => minimalDelivered.push({ sessionId: id, tuples }) }), flush: async () => {} },
+    get: () => undefined,
+  };
+  const minimalNotify = await sendOnce(minimalCtx, minimalStore, minimalSnap.requests, { preferSoft: false, detail: 'minimal' });
+  const minimalTexts = minimalDelivered.map((d) => d.tuples?.[0]?.[1]?.content?.[0]?.text);
+  step('6c) notifyDetail=minimal：文本仍严格等于「已重启」',
+    minimalNotify.method === 'schedule' && minimalTexts.length === 1 && minimalTexts[0] === NOTICE_TEXT,
+    `文本=${JSON.stringify(minimalTexts)}`);
 
   const notify2 = await sendOnce(ctxMock, store, queueSnapshot, { preferSoft: true });
   step('6b) 通知去重：再次 sendOnce 返回 none',
@@ -202,6 +219,49 @@ async function main() {
   step('7) 恢复序列 chooseRecoverySequence：含 baseline 兜底项',
     hasBaseline,
     `候选=${sequence.map((c) => c.kind).join(' → ')}`);
+
+  // ---- 步骤 7b：恢复路径的数据留痕（新宿主 armed 分支先于 finishSuccess 写 healthy 时也不丢）----
+  await store.enqueue('session-dryrun-3', 'recovery-notice-test');
+  const mockRec = createMockProcDriver();
+  mockRec.registerHost(HOST_PID, LAUNCH.join(' '), LAUNCH[0]);
+  let recMarker = false;
+  const recHealthy = (st) => {
+    if (mockRec.launched.length >= 2 && !recMarker) {
+      recMarker = true;
+      // 模拟新宿主插件 armed 分支：只补 healthy，不覆盖监督进程拉起前写入的 recovered/attempts/recoveredFrom。
+      store.completeRound({ healthy: true }).catch(() => {});
+      return false;
+    }
+    return recMarker && st?.currentRound?.status === 'succeeded';
+  };
+  const began3 = await store.beginRound({ id: 'round-dryrun-3' });
+  const supRec = await runSupervision({
+    stateFilePath,
+    profileDir,
+    backupsDir,
+    baselineDir,
+    hostPid: HOST_PID,
+    hostLaunchCommand: LAUNCH,
+    killWaitSeconds: 0,
+    healthPollMs: 50,
+    healthTimeoutSeconds: 1,
+    maxAttempts: 2,
+    proc: mockRec,
+    isHealthy: recHealthy,
+    writeLogFile: false,
+  });
+  const afterRec = await store.readState();
+  const recResult = afterRec.currentRound?.result ?? {};
+  const recOk = began3.ok && supRec.exitCode === 0 && supRec.outcome === 'succeeded'
+    && afterRec.currentRound?.status === 'succeeded'
+    && recResult.recovered === true && recResult.attempts === 1
+    && recResult.recoveredFrom?.kind === 'snapshot'
+    && /^snapshot-/.test(recResult.recoveredFrom?.label ?? '')
+    && Number.isFinite(Date.parse(afterRec.currentRound?.completedAt));
+  step('7b) 恢复成功：recoveredFrom/attempts/completedAt 落盘且不被 armed 分支覆盖',
+    recOk,
+    `outcome=${supRec.outcome}, recovered=${recResult.recovered}, attempts=${recResult.attempts}, `
+    + `recoveredFrom=${JSON.stringify(recResult.recoveredFrom)}, completedAt=${afterRec.currentRound?.completedAt}`);
 
   // ---- 步骤 9（M6 遗留边界验证）：同一 hostLaunchCommand 循环重拉对命令级错误无效 ----
   // DESIGN §10 已知边界（非本里程碑修复项）：恢复=回拷配置+重拉同一命令，
