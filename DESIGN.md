@@ -301,3 +301,9 @@ watchdog（轮询活跃会话判定）
   attempts/completedAt 落盘且不被 armed 分支覆盖、minimal 文本）；selftest 6/6；fault-injection 19/19；
   真实 Web 设置页实测：出现「自动重启守护」、8 个字段回显、修改 notifyDetail 保存后
   `cordis.patch.yml` 出现 `notifyDetail: brief`、恢复默认后文件与备份逐字节一致、越界输入被拦截且不写盘。
+- **真实重启实测（2026-12-27）**：
+  - 正常路径 round-1798361859223：首次成功，通知含状态/轮次/耗时/重启前快照/回退版本：无/恢复记录：无/日志与备份路径。
+  - 故障注入回退 round-1798363273213：把 `auto-restart-guard` 的 `maxAttempts` 覆盖为 999（YAML 合法、无 BOM，
+    重启前 6 项安全检查通过）→ 新宿主插件加载失败、健康超时 → 恢复尝试 1 仍失败（snapshot-20261227092113）
+    → 尝试 2 回退 `snapshot-20261227091957` 成功；通知显示「经 2 次恢复尝试，已回退」、回退版本与恢复记录正确；
+    回退后 profile 三件套与注入前备份逐字节一致。

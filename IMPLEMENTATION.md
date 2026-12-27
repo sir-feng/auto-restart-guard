@@ -190,4 +190,8 @@ spawn 捕获确认 killWait=45/maxAttempts=5/backupRetention=7/healthTimeout=90 
 - 真实 Web 设置页（本机 12798）：设置侧栏出现「自动重启守护」，8 字段回显正确；修改 `notifyDetail`
   保存 → `cordis.patch.yml` 出现 `notifyDetail: brief`；点「恢复默认」→ 文件与测试前备份逐字节一致；
   输入越界 watchdogPollMs=999999 → 提示「输入无效」且文件未变。
-- 未做：真实宿主重启端到端通知验证（需用户同意并挑时间）。
+- 真实宿主重启（2026-12-27）：正常路径 round-1798361859223 首次成功，通知字段正确；故障注入回退
+  round-1798363273213（把 auto-restart-guard 的 maxAttempts 覆盖为 999，YAML 合法且 6 项安全检查通过）
+  → 新宿主不健康 → 恢复尝试 1 仍失败（snapshot-20261227092113）→ 尝试 2 回退 snapshot-20261227091957
+  成功；通知显示「经 2 次恢复尝试，已回退」，回退版本/恢复记录/日志路径正确；回退后 profile 三件套
+  与注入前备份逐字节一致。
