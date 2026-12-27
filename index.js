@@ -77,21 +77,21 @@ const DEFAULT_WATCHDOG_POLL_MS = 2000;
  */
 export const Config = z.object({
   healthPollMs: z.number().min(100).max(60000).step(100).default(DEFAULT_HEALTH_POLL_MS)
-    .description('监督进程健康轮询间隔（毫秒）').volatile(),
+    .description('监督进程健康检查间隔（毫秒）').volatile(),
   watchdogPollMs: z.number().min(100).max(60000).step(100).default(DEFAULT_WATCHDOG_POLL_MS)
-    .description('watchdog 检查队列的轮询间隔（毫秒）').volatile(),
+    .description('守护轮询间隔（毫秒；检查排队重启请求）').volatile(),
   killWaitSeconds: z.number().min(0).max(600).step(1).default(20)
-    .description('结束宿主进程后、拉起前等待的秒数').volatile(),
+    .description('结束宿主后等待（秒）').volatile(),
   maxAttempts: z.number().min(1).max(20).step(1).default(3)
-    .description('单轮内恢复重试上限（时间链回溯次数）').volatile(),
+    .description('恢复尝试上限').volatile(),
   healthTimeoutSeconds: z.number().min(5).max(600).step(1).default(60)
-    .description('健康轮询超时（秒）').volatile(),
+    .description('健康检查超时（秒）').volatile(),
   backupRetention: z.number().min(1).max(200).step(1).default(10)
-    .description('时间链快照滚动保留份数（基线不受影响）').volatile(),
+    .description('快照保留份数').volatile(),
   rescueDeployDir: z.string().default(join(homedir(), 'Desktop', 'DSH救援'))
-    .description('救援脚本桌面部署目录').volatile(),
+    .description('救援脚本部署目录').volatile(),
   notifyDetail: z.union([z.const('full'), z.const('brief'), z.const('minimal')]).default('full')
-    .description('重启成功通知的详细程度（full=含日志路径与恢复记录）').volatile(),
+    .description('重启通知详细程度（full=详细，brief=简要，minimal=仅「已重启」）').volatile(),
 });
 
 /**

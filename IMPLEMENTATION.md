@@ -195,3 +195,15 @@ spawn 捕获确认 killWait=45/maxAttempts=5/backupRetention=7/healthTimeout=90 
   → 新宿主不健康 → 恢复尝试 1 仍失败（snapshot-20261227092113）→ 尝试 2 回退 snapshot-20261227091957
   成功；通知显示「经 2 次恢复尝试，已回退」，回退版本/恢复记录/日志路径正确；回退后 profile 三件套
   与注入前备份逐字节一致。
+
+**设置页改版（2026-12-27）**
+- `client.js`：改为 3 个固定可见分组（通知 / 重启调优 / 救援与定时备份）+ 卡片；样式改用官方
+  `--dsw-alias-*` / `--dsw-radius-*` token（含 hover/focus/disabled/invalid 状态）；页首加生效时机条；
+  每条提示补默认值/范围/风险；`notifyDetail` 选项中文；底部 sticky 保存栏含「放弃更改」「保存」与状态文字；
+  客户端补 step 校验并聚焦非法字段；保存被拒时区分 revision 冲突提示；草稿以差异字段存
+  `sessionStorage`、`beforeunload` 提示、保存/放弃清理、打开恢复；逐字段恢复默认不丢其他草稿。
+- `index.js`：仅同步 Config 字段 description 文案，逻辑未动。
+- 本轮未做（按评审收敛方案延后）：只读运行状态区（需 Host 只读接口）、`backupIntervalHours`
+  （需先支持修改触发间隔并重新注册 `DSHRescueAuto`）；任务名与 `KeepAuto` 保持不暴露。
+- 实机验证（127.0.0.1:6079）：3 组 / 8 字段回显、sticky 栏滚动全程可见且不遮末行、2050 被拦截并聚焦、
+  notifyDetail 保存→patch→恢复默认撤销、草稿关闭重开恢复与放弃清空均通过；回归 10/10、12/12、6/6、19/19。

@@ -307,3 +307,30 @@ watchdog（轮询活跃会话判定）
     重启前 6 项安全检查通过）→ 新宿主插件加载失败、健康超时 → 恢复尝试 1 仍失败（snapshot-20261227092113）
     → 尝试 2 回退 `snapshot-20261227091957` 成功；通知显示「经 2 次恢复尝试，已回退」、回退版本与恢复记录正确；
     回退后 profile 三件套与注入前备份逐字节一致。
+
+## 20. 设置页信息架构改版（2026-12-27）
+
+- **信息架构**：3 个固定可见分组（不折叠）：**通知**（`notifyDetail`，置顶，标签「基本」）/
+  **重启调优**（触发与轮询：`watchdogPollMs`、`healthPollMs`；恢复与备份：`killWaitSeconds`、
+  `healthTimeoutSeconds`、`maxAttempts`、`backupRetention`；标签「通常无需修改」）/
+  **救援与定时备份**（`rescueDeployDir` + 只读「定时备份计划」行：`DSHRescueAuto · 每小时 · 保留 96 份`）。
+- **视觉**：沿用 DSH 设置页样式：18px/500 页标题、13px/500 组标题、0.5px 卡片描边 + 20px 圆角、
+  36px 高控件 + 12px 圆角、行内左侧标签/说明 + 右侧控件；全部用官方
+  `--dsw-alias-*` / `--dsw-radius-*` token（跟随主题），不硬编码白色；控件有
+  hover / focus-visible / disabled / invalid 状态。
+- **交互与文案**：页首加「生效时机」条；提示补默认值/范围/生效时机与关键风险；
+  `notifyDetail` 选项改纯中文（详细 / 简要 / 仅「已重启」）；底部 sticky 保存栏含
+  「放弃更改」「保存」与状态提示，无修改或只读时禁用；客户端校验 min/max/integer/step
+  （100 的倍数）并聚焦首个非法字段；Host 拒绝时区分 revision 冲突与一般拒绝。
+  对口径修正：`backupRetention` 是「下一轮创建快照时按新值清理旧快照」（不是立即清理）；
+  `killWaitSeconds` 提示「过小可能导致进程或端口未完全释放」而不是无依据的硬建议；
+  `maxAttempts` 说明「健康基线始终最后兜底；调大恢复更久」。
+- **草稿保护**：未保存修改写 `sessionStorage`（仅差异字段），重新打开设置页自动恢复；
+  `beforeunload` 提示；保存/放弃/恢复默认清理；逐字段「恢复默认」不影响其他草稿字段。
+- **本轮不做**：只读运行状态区（需 Host 只读接口）；定时备份参数暴露
+  （需先支持修改触发间隔并重新注册任务）；任务名 / `KeepAuto` 不暴露。
+- **验证（实机 127.0.0.1:6079）**：3 组 / 8 字段回显正常；底部保存栏在滚动顶部与底部都可见且不遮最后一行；
+  `watchdogPollMs=2050` 被客户端拦截并聚焦该字段（`aria-invalid=true`）；`notifyDetail` 保存后
+  `cordis.patch.yml` 出现对应值，恢复默认后撤销；修改 `watchdogPollMs` 后关闭再打开设置页恢复草稿
+  （`sessionStorage` 仅存 `{"watchdogPollMs":"2100"}`），放弃更改后清空；现有回归
+  notify-text 10/10、dryrun 12/12、selftest 6/6、fault-injection 19/19 全过。
