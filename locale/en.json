@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Auto restart guard",
-    "description": "Lets any session queue a request to restart the host: pre-restart safety checks and timeline backups, an independent supervisor process performs the restart and recovery, and queued sessions are notified on success."
+    "description": "Lets any session queue a request to restart the host: pre-restart safety checks and timeline snapshots, an independent supervisor process performs the restart and rolls the configuration back through the snapshot chain on failure. On success each queued session receives a detailed notice covering status, duration, rollback version, recovery records and log paths. The settings page exposes polling, recovery, backup and notification options with a live read-only status card."
   }
 }
